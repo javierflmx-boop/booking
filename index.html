@@ -1633,6 +1633,7 @@ function savePayment(invId, idx){
   else { inv.payments.push(payment); }
   syncPaidStatus(inv);
   saveData();
+  refreshSharedInvoice(invId);
   closePicker();
   renderOwner();
   openInvoiceModal(invId);
@@ -1644,6 +1645,7 @@ function deletePayment(invId, idx){
   inv.payments.splice(idx,1);
   syncPaidStatus(inv);
   saveData();
+  refreshSharedInvoice(invId);
   renderOwner();
   openInvoiceModal(invId);
 }
@@ -1660,11 +1662,11 @@ function saveInvoice(id){
   };
   if(id){ Object.assign(db.invoices.find(i=>i.id===id), data); }
   else { db.invoices.push({id:newId(), ...data, payments:[]}); }
-  saveData(); closeModal(); renderOwner();
+  saveData(); if(id) refreshSharedInvoice(id); closeModal(); renderOwner();
 }
 function deleteInvoice(id){ db.invoices = db.invoices.filter(i=>i.id!==id); saveData(); closeModal(); renderOwner(); }
 
-function generateInvoiceDocHTML(id){
+function generateInvoiceDocHTML(id, publicMode){
   const inv = db.invoices.find(i=>i.id===id);
   const cust = db.customers.find(c=>c.id===inv.customerId) || {name:'',address:''};
   const total = itemsTotal(inv.items);
@@ -1785,7 +1787,7 @@ function generateInvoiceDocHTML(id){
     @media print{ .print-bar{display:none;} body{background:#fff;} .sheet{box-shadow:none;margin:0;border:none;} }
   </style></head><body>
   <div class="print-bar">
-    <button class="print-btn" style="background:#233D4D;margin-right:8px;" onclick="if(window.opener){window.opener.openInvoiceModal(${id});window.opener.focus();} window.close();">← Back to Edit</button>
+    ${publicMode?'':`<button class="print-btn" style="background:#233D4D;margin-right:8px;" onclick="if(window.opener){window.opener.openInvoiceModal(${id});window.opener.focus();} window.close();">← Back to Edit</button>`}
     <button class="print-btn" onclick="window.print()">Print / Save as PDF</button>
   </div>
   <div class="sheet">
@@ -1916,6 +1918,7 @@ function saveScopeEditor(invId){
   const rev = document.getElementById('f_scopeRev').value.trim();
   inv.scopeChange = orig ? {original:orig, revised:rev} : null;
   saveData();
+  refreshSharedInvoice(invId);
   closePicker();
 }
 function viewInvoiceDocument(id){
@@ -1975,7 +1978,7 @@ function businessFooterLines(){
   }
   return lines;
 }
-function buildInvoiceEmail(id){
+function buildInvoiceEmail(id, link){
   const inv = db.invoices.find(i=>i.id===id);
   const cust = db.customers.find(c=>c.id===inv.customerId);
   if(!cust || !cust.email) return null;
@@ -2011,6 +2014,12 @@ function buildInvoiceEmail(id){
     lines.push(`PAID TO DATE: $${paidSoFar.toLocaleString()}`);
     lines.push(`BALANCE DUE: $${(total-paidSoFar).toLocaleString()}`);
   }
+  if(link){
+    lines.push('');
+    lines.push('VIEW YOUR FULL INVOICE ONLINE');
+    lines.push('Scope of work, payment history and balance. You can print it or save it as a PDF from that page:');
+    lines.push(link);
+  }
   lines.push('');
   lines.push('Thank you for your business.');
   lines.push('');
@@ -2020,12 +2029,34 @@ function buildInvoiceEmail(id){
   if(footer1.length){ lines.push(''); lines.push(...footer1); }
   return { to: cust.email, subject: `${invoiceNum} from ${company}`, text: lines.join('\n') };
 }
-function sendInvoiceEmail(id){
-  const built = buildInvoiceEmail(id);
-  if(!built){
+function newShareToken(){
+  try{ if(crypto.randomUUID) return crypto.randomUUID().replace(/-/g,'') + Math.random().toString(36).slice(2,8); }catch(e){}
+  return Date.now().toString(36)+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2);
+}
+async function publishInvoiceSnapshot(inv){
+  if(!currentUserId) return {error:{message:'not signed in'}};
+  if(!inv.shareToken){ inv.shareToken = newShareToken(); saveData(); }
+  const html = generateInvoiceDocHTML(inv.id, true);
+  const { error } = await supabaseClient.from('shared_invoices')
+    .upsert({ token: inv.shareToken, owner_id: currentUserId, html, created_at: new Date().toISOString() });
+  return { error };
+}
+function refreshSharedInvoice(invId){
+  const inv = db.invoices.find(i=>i.id===invId);
+  if(inv && inv.shareToken){ publishInvoiceSnapshot(inv).then(r=>{ if(r.error) console.error('Share refresh failed:', r.error); }); }
+}
+function invoiceShareLink(inv){ return 'https://estimo.day/?inv=' + inv.shareToken; }
+async function sendInvoiceEmail(id){
+  const inv = db.invoices.find(i=>i.id===id);
+  const cust = db.customers.find(c=>c.id===inv.customerId);
+  if(!cust || !cust.email){
     alert('This customer has no email on file yet. Add one in Customers, then try again.');
     return;
   }
+  const pub = await publishInvoiceSnapshot(inv);
+  const link = pub.error ? null : invoiceShareLink(inv);
+  if(pub.error){ console.error('Share link failed:', pub.error); }
+  const built = buildInvoiceEmail(id, link);
   showEmailPreview(built, () => confirmSendInvoiceEmail(id, built));
 }
 function confirmSendInvoiceEmail(id, built){
@@ -2156,6 +2187,19 @@ function deletePartner(id){ db.partners = db.partners.filter(p=>p.id!==id); save
    remembers it), skip straight to the dashboard. Otherwise show the
    sign-up/log-in screen. */
 (async function boot(){
+  // Customer-facing link: estimo.day/?inv=TOKEN shows the invoice only (no login).
+  const sharedToken = new URLSearchParams(location.search).get('inv');
+  if(sharedToken){
+    document.getElementById('bootLoader').classList.add('hidden');
+    const { data, error } = await supabaseClient.rpc('get_shared_invoice', { p_token: sharedToken });
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox','allow-scripts allow-modals');
+    frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;background:#fff;z-index:99999;';
+    frame.srcdoc = (!error && data) ? data
+      : '<body style="font-family:sans-serif;padding:40px;text-align:center;color:#233D4D"><h2>Invoice not found</h2><p>This link may be wrong or expired. Please contact the sender.</p></body>';
+    document.body.appendChild(frame);
+    return;
+  }
   const { data: { session } } = await supabaseClient.auth.getSession();
   document.getElementById('bootLoader').classList.add('hidden');
   if(session){
